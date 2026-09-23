@@ -9,14 +9,18 @@ struct __swift_subclassShimAllocator<
   static void *allocate() { return T::operator new(sizeof(T)); }
 };
 
+/// No-op field-destroy callback for `__SwiftSubclassShim`.
+inline void __swift_subclassShimDestroyFieldsNoop(void *) {}
+
 /// Backing storage for a Swift class that subclasses a C++ foreign reference
 /// type `Base` and adds stored properties.
-template <class Base, unsigned long Size, unsigned long Align>
+template <class Base, unsigned long Size, unsigned long Align,
+          void (*DestroyFields)(void *)>
 struct __SwiftSubclassShim : Base {
   alignas(Align) char __swiftFields[Size];
 
   // Base must have a virtual destructor.
-  ~__SwiftSubclassShim() override {}
+  ~__SwiftSubclassShim() override { DestroyFields(this); }
 
   static __SwiftSubclassShim *__swift_allocate() {
 #ifdef __STDCPP_DEFAULT_NEW_ALIGNMENT__
