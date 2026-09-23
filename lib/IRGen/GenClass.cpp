@@ -19,6 +19,7 @@
 #include "swift/ABI/Class.h"
 #include "swift/ABI/MetadataValues.h"
 #include "swift/AST/ASTContext.h"
+#include "swift/AST/ASTMangler.h"
 #include "swift/AST/AttrKind.h"
 #include "swift/AST/ClangModuleLoader.h"
 #include "swift/AST/Decl.h"
@@ -939,6 +940,54 @@ static SmallVector<SILType, 4> getTailAllocatedElementTypes(IRGenModule &IGM,
   return result;
 }
 
+/// Whether \p selfType (a foreign reference subclass) has any non-trivially
+/// destructible Swift stored property, and therefore needs a real
+/// `DestroyFields` thunk rather than the no-op.
+static bool
+foreignReferenceSubclassNeedsDestroyThunk(IRGenModule &IGM, SILType selfType) {
+  auto classDecl = selfType.getClassDecl();
+  return llvm::any_of(classDecl->getStoredProperties(), [&](VarDecl *prop) {
+    auto fieldTy = selfType.getFieldType(prop, IGM.getSILModule(),
+                                         IGM.getMaximalTypeExpansionContext());
+    return !IGM.getTypeInfo(fieldTy).isTriviallyDestroyable(
+        ResilienceExpansion::Maximal);
+  });
+}
+
+/// Emit the body of the per-subclass `DestroyFields` thunk (if not already
+/// emitted). The thunk receives the object pointer and destroys the subclass's
+/// Swift stored properties (leaving the C++ base subobject to `~Base`).
+static void emitForeignReferenceSubclassDestroyFieldsThunk(
+    IRGenModule &IGM, SILType selfType, const clang::FunctionDecl *thunkDecl) {
+  auto *fn = cast<llvm::Function>(
+      IGM.getAddrOfClangGlobalDecl(clang::GlobalDecl(thunkDecl), ForDefinition));
+  if (!fn->isDeclaration())
+    return;
+
+  // The subclass may be used from other modules, so allow the thunk to be
+  // emitted (and merged) wherever needed.
+  fn->setLinkage(llvm::GlobalValue::LinkOnceODRLinkage);
+  fn->setVisibility(llvm::GlobalValue::HiddenVisibility);
+
+  IRGenFunction IGF(IGM, fn);
+  if (IGM.DebugInfo)
+    IGM.DebugInfo->emitArtificialFunction(IGF, fn);
+
+  llvm::Value *self = fn->getArg(0);
+  auto classDecl = selfType.getClassDecl();
+  for (auto prop : classDecl->getStoredProperties()) {
+    auto fieldTy = selfType.getFieldType(prop, IGM.getSILModule(),
+                                         IGM.getMaximalTypeExpansionContext());
+    auto &fieldTI = IGF.getTypeInfo(fieldTy);
+    if (fieldTI.isTriviallyDestroyable(ResilienceExpansion::Maximal))
+      continue;
+    auto addr =
+        projectPhysicalClassMemberAddress(IGF, self, selfType, fieldTy, prop);
+    fieldTI.destroy(IGF, addr.getAddress(), fieldTy, /*isOutlined=*/true);
+  }
+  IGF.Builder.CreateRetVoid();
+}
+
 static const clang::CXXRecordDecl *
 getForeignReferenceSubclassShim(IRGenFunction &IGF, SILType selfType,
                                 const ClassLayout &classLayout) {
@@ -970,8 +1019,21 @@ getForeignReferenceSubclassShim(IRGenFunction &IGF, SILType selfType,
   uint64_t addedSize = instanceSize - baseDataSize;
   uint64_t addedAlign = classLayout.getAlignment().getValue();
 
+  // If the subclass has non-trivially-destructible stored properties, emit a
+  // per-subclass `DestroyFields` thunk and thread it into the shim so its
+  // destructor destroys those properties; otherwise the no-op default is used.
+  const clang::FunctionDecl *destroyThunk = nullptr;
+  if (foreignReferenceSubclassNeedsDestroyThunk(IGM, selfType)) {
+    Mangle::ASTMangler mangler(IGM.Context);
+    std::string name =
+        "__swift_destroy_fields_" + mangler.mangleNominalType(classDecl);
+    destroyThunk =
+        importer->getForeignReferenceSubclassDestroyFieldsThunk(name);
+    emitForeignReferenceSubclassDestroyFieldsThunk(IGM, selfType, destroyThunk);
+  }
+
   auto shim = importer->instantiateForeignReferenceSubclassShim(
-      baseRecord, addedSize, addedAlign);
+      baseRecord, addedSize, addedAlign, destroyThunk);
   assert(shim && "could not instantiate foreign reference subclass shim");
 
   // The shim is allocated, and deallocated, at its own size, so it must hold

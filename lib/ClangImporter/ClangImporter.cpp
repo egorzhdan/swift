@@ -8712,7 +8712,7 @@ ClangImporter::instantiateCXXClassTemplate(
 const clang::CXXRecordDecl *
 ClangImporter::instantiateForeignReferenceSubclassShim(
     const clang::CXXRecordDecl *base, uint64_t swiftFieldsSize,
-    uint64_t swiftFieldsAlign) {
+    uint64_t swiftFieldsAlign, const clang::FunctionDecl *destroySwiftFields) {
   auto &ctx = Impl.SwiftContext;
 
   // Look up `__SwiftSubclassShim` in CxxShim module.
@@ -8727,6 +8727,18 @@ ClangImporter::instantiateForeignReferenceSubclassShim(
       const_cast<clang::ClassTemplateDecl *>(dyn_cast<clang::ClassTemplateDecl>(
           templateResults.front()->getClangDecl()));
 
+  // `DestroyFields` callback is either the Swift-emitted per-subclass thunk
+  // emitted by IRGen, or the no-op fallback for trivially destructible fields.
+  auto destroyFn = const_cast<clang::FunctionDecl *>(destroySwiftFields);
+  if (!destroyFn) {
+    SmallVector<ValueDecl *, 1> destroyResults;
+    ctx.lookupInModule(cxxShimModule, "__swift_subclassShimDestroyFieldsNoop",
+                       destroyResults);
+    ASSERT(destroyResults.size() == 1);
+    destroyFn = const_cast<clang::FunctionDecl *>(
+        dyn_cast<clang::FunctionDecl>(destroyResults.front()->getClangDecl()));
+  }
+
   auto &clangCtx = getClangASTContext();
   clang::QualType baseType = clangCtx.getCanonicalTagType(base);
   clang::QualType unsignedLongTy = clangCtx.UnsignedLongTy;
@@ -8740,10 +8752,14 @@ ClangImporter::instantiateForeignReferenceSubclassShim(
         unsignedLongTy);
   };
 
-  // __SwiftSubclassShim<Base, Size, Align>
-  SmallVector<clang::TemplateArgument, 3> shimTemplateArgs = {
+  clang::QualType destroyFnPtrType =
+      clangCtx.getPointerType(destroyFn->getType());
+  clang::TemplateArgument destroyArg(destroyFn, destroyFnPtrType);
+
+  // __SwiftSubclassShim<Base, Size, Align, DestroyFields>
+  SmallVector<clang::TemplateArgument, 4> shimTemplateArgs = {
       clang::TemplateArgument(baseType), integralArg(swiftFieldsSize),
-      integralArg(swiftFieldsAlign)};
+      integralArg(swiftFieldsAlign), destroyArg};
 
   // Find or create the clang specialization. Don't import the type into Swift.
   llvm::FoldingSetInsertToken insertPosition;
@@ -8771,6 +8787,40 @@ ClangImporter::instantiateForeignReferenceSubclassShim(
   }
 
   return spec;
+}
+
+clang::FunctionDecl *
+ClangImporter::getForeignReferenceSubclassDestroyFieldsThunk(StringRef name) {
+  auto &clangCtx = getClangASTContext();
+  auto clangTU = clangCtx.getTranslationUnitDecl();
+  auto &ident = clangCtx.Idents.get(name);
+  clang::DeclarationName declName(&ident);
+
+  // If thunk already exists, return it.
+  for (auto found : clangTU->lookup(declName))
+    if (auto fn = dyn_cast<clang::FunctionDecl>(found))
+      return fn;
+
+  // Declare `extern void <name>(void *)`. External linkage is required for it
+  // to be usable as a non-type template argument.
+  clang::QualType voidPtrTy = clangCtx.VoidPtrTy;
+  clang::FunctionProtoType::ExtProtoInfo epi;
+  clang::QualType fnTy =
+      clangCtx.getFunctionType(clangCtx.VoidTy, {voidPtrTy}, epi);
+
+  auto fn = clang::FunctionDecl::Create(
+      clangCtx, clangTU, clang::SourceLocation(), clang::SourceLocation(), declName,
+      fnTy, clangCtx.getTrivialTypeSourceInfo(fnTy), clang::SC_Extern);
+  auto param = clang::ParmVarDecl::Create(
+      clangCtx, fn, clang::SourceLocation(), clang::SourceLocation(),
+      /*Id=*/nullptr, voidPtrTy, clangCtx.getTrivialTypeSourceInfo(voidPtrTy),
+      clang::SC_None, /*DefArg=*/nullptr);
+  param->setImplicit();
+  fn->setParams({param});
+  fn->setImplicit();
+  clangTU->addDecl(fn);
+
+  return fn;
 }
 
 // On Windows and 32-bit platforms we need to force "Int" to actually be
